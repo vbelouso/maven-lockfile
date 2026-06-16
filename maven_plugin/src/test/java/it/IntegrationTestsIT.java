@@ -878,6 +878,48 @@ public class IntegrationTestsIT {
     }
 
     @MavenTest
+    public void dependencyParentFallback(MavenExecutionResult result) throws Exception {
+        // contract: dependency parent POMs must still be emitted when MavenProject parent links are absent
+        // and parent metadata must be resolved from model/raw POM fallback paths.
+        System.out.println("Running 'dependencyParentFallback' integration test.");
+        assertThat(result).isSuccessful();
+        Path lockFilePath = findFile(result, "lockfile.json");
+        assertThat(lockFilePath).exists();
+        var lockFile = LockFile.readLockFile(lockFilePath);
+
+        var quarkusJackson = lockFile.getDependencies().stream()
+                .filter(dep -> dep.getGroupId().getValue().equals("io.quarkus")
+                        && dep.getArtifactId().getValue().equals("quarkus-jackson"))
+                .findFirst()
+                .orElseThrow(() -> new AssertionError("quarkus-jackson dependency not found"));
+
+        var parentPom = quarkusJackson.getParentPom();
+        assertThat(parentPom).isNotNull();
+        assertThat(parentPom.getGroupId()).extracting(GroupId::getValue).isEqualTo("io.quarkus");
+        assertThat(parentPom.getArtifactId()).extracting(ArtifactId::getValue).isEqualTo("quarkus-jackson-parent");
+        assertThat(parentPom.getChecksum()).isNotBlank();
+    }
+
+    @MavenTest
+    public void managedPropertiesArtifactFromBom(MavenExecutionResult result) throws Exception {
+        // contract: dependencyManagement artifacts with non-jar type (for example type=properties)
+        // must be included so hermetic/offline builds can resolve Quarkus platform metadata.
+        System.out.println("Running 'managedPropertiesArtifactFromBom' integration test.");
+        assertThat(result).isSuccessful();
+        Path lockFilePath = findFile(result, "lockfile.json");
+        assertThat(lockFilePath).exists();
+        var lockFile = LockFile.readLockFile(lockFilePath);
+
+        lockFile.getBoms().stream()
+                .filter(bom -> bom.getGroupId().getValue().equals("io.quarkus.platform")
+                        && bom.getArtifactId().getValue().equals("quarkus-bom-quarkus-platform-properties")
+                        && bom.getVersion().getValue().equals("3.29.4"))
+                .findFirst()
+                .orElseThrow(() -> new AssertionError(
+                        "quarkus-bom-quarkus-platform-properties not found in lockfile BOM entries"));
+    }
+
+    @MavenTest
     public void bomPom(MavenExecutionResult result) throws Exception {
         // contract: the lockfile should contain BOM POMs in case any of the dependencies import them
         System.out.println("Running 'bomPom' integration test.");

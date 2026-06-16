@@ -12,6 +12,8 @@ import java.util.Collections;
 import java.util.List;
 import java.util.Set;
 import java.util.TreeSet;
+import org.apache.maven.artifact.DefaultArtifact;
+import org.apache.maven.artifact.handler.DefaultArtifactHandler;
 import org.apache.maven.artifact.repository.ArtifactRepository;
 import org.apache.maven.execution.MavenSession;
 import org.apache.maven.model.Dependency;
@@ -55,9 +57,11 @@ public class BomResolver {
         for (Dependency dependency : dependencyManagement.getDependencies()) {
             // A BOM POM always has type=pom and scope=import
             if ("pom".equals(dependency.getType()) && "import".equals(dependency.getScope())) {
-                var resolvedVersion = resolveVersionFromPlaceholder(dependency.getVersion(), project);
+                var resolvedGroupId = resolvePlaceholder(dependency.getGroupId(), project);
+                var resolvedArtifactId = resolvePlaceholder(dependency.getArtifactId(), project);
+                var resolvedVersion = resolvePlaceholder(dependency.getVersion(), project);
                 var bomProjectOptional = projectBuilder.buildFromGav(
-                        dependency.getGroupId(), dependency.getArtifactId(), resolvedVersion);
+                        resolvedGroupId, resolvedArtifactId, resolvedVersion);
 
                 if (bomProjectOptional.isEmpty()) {
                     PluginLogManager.getLog().warn(String.format("Could not resolve BOM for %s", dependency));
@@ -71,6 +75,28 @@ public class BomResolver {
                     bomTree.setBoms(bomBoms);
                 }
                 boms.add(bomTree);
+                continue;
+            }
+
+            // Some platforms (for example Quarkus) expose required managed metadata artifacts
+            // (e.g. type=properties/json) via dependencyManagement. Include them so hermetic
+            // builds can resolve plugin/bootstrap metadata without network access.
+            if (isManagedMetadataType(dependency.getType())) {
+                Pom metadataPom = resolveManagedMetadataArtifact(dependency, project);
+                if (metadataPom != null) {
+                    boms.add(metadataPom);
+                }
+                continue;
+            }
+
+            // Quarkus native bootstrap can resolve additional extension artifacts that are only present
+            // as managed jar entries in the imported platform BOM. Include those as explicit lock entries
+            // to keep hermetic/offline builds complete.
+            if (shouldIncludeManagedJarArtifact(project, dependency)) {
+                Pom managedPom = resolveManagedMetadataArtifact(dependency, project);
+                if (managedPom != null) {
+                    boms.add(managedPom);
+                }
             }
         }
 
@@ -107,19 +133,81 @@ public class BomResolver {
         });
     }
 
-    private String resolveVersionFromPlaceholder(String version, MavenProject project) {
-        if (version != null && version.startsWith("${") && version.endsWith("}")) {
-            String propertyName = version.substring(2, version.length() - 1);
+    String resolvePlaceholder(String value, MavenProject project) {
+        if (value == null) {
+            return null;
+        }
+        String current = value;
+        // Resolve nested placeholders up to a small bounded depth.
+        for (int i = 0; i < 5; i++) {
+            if (!(current.startsWith("${") && current.endsWith("}"))) {
+                return current;
+            }
+            String propertyName = current.substring(2, current.length() - 1);
+            String resolved = resolveProperty(propertyName, project);
+            if (resolved == null || resolved.equals(current)) {
+                return current;
+            }
+            current = resolved;
+        }
+        return current;
+    }
 
-            // Check project properties (interpolated model has all properties resolved)
-            var resolvedVersion = project.getModel().getProperties().getProperty(propertyName);
-
-            if (resolvedVersion != null) {
-                return resolvedVersion;
+    private String resolveProperty(String propertyName, MavenProject project) {
+        if ("project.version".equals(propertyName) || "pom.version".equals(propertyName)) {
+            if (project.getVersion() != null) {
+                return project.getVersion();
+            }
+            if (project.getModel().getVersion() != null) {
+                return project.getModel().getVersion();
+            }
+            if (project.getOriginalModel() != null && project.getOriginalModel().getVersion() != null) {
+                return project.getOriginalModel().getVersion();
             }
         }
 
-        return version;
+        if ("project.groupId".equals(propertyName) || "pom.groupId".equals(propertyName)) {
+            if (project.getGroupId() != null) {
+                return project.getGroupId();
+            }
+            if (project.getModel().getGroupId() != null) {
+                return project.getModel().getGroupId();
+            }
+            if (project.getOriginalModel() != null && project.getOriginalModel().getGroupId() != null) {
+                return project.getOriginalModel().getGroupId();
+            }
+        }
+
+        if ("project.artifactId".equals(propertyName) || "pom.artifactId".equals(propertyName)) {
+            if (project.getArtifactId() != null) {
+                return project.getArtifactId();
+            }
+            if (project.getModel().getArtifactId() != null) {
+                return project.getModel().getArtifactId();
+            }
+            if (project.getOriginalModel() != null && project.getOriginalModel().getArtifactId() != null) {
+                return project.getOriginalModel().getArtifactId();
+            }
+        }
+
+        // Check interpolated model properties first.
+        var modelProps = project.getModel().getProperties();
+        if (modelProps != null) {
+            var resolved = modelProps.getProperty(propertyName);
+            if (resolved != null) {
+                return resolved;
+            }
+        }
+
+        // Fall back to original model properties.
+        if (project.getOriginalModel() != null && project.getOriginalModel().getProperties() != null) {
+            var resolved = project.getOriginalModel().getProperties().getProperty(propertyName);
+            if (resolved != null) {
+                return resolved;
+            }
+        }
+
+        return null;
     }
 
     private Pom resolveBomParents(MavenProject start) {
@@ -172,5 +260,76 @@ public class BomResolver {
                 checksumAlgorithm,
                 checksum,
                 parent);
+    }
+
+    private Pom resolveManagedMetadataArtifact(Dependency dependency, MavenProject project) {
+        var resolvedGroupId = resolvePlaceholder(dependency.getGroupId(), project);
+        var resolvedArtifactId = resolvePlaceholder(dependency.getArtifactId(), project);
+        var resolvedVersion = resolvePlaceholder(dependency.getVersion(), project);
+        var resolvedClassifier = resolvePlaceholder(dependency.getClassifier(), project);
+        var resolvedType = resolvePlaceholder(dependency.getType(), project);
+
+        if (resolvedGroupId == null
+                || resolvedArtifactId == null
+                || resolvedVersion == null
+                || resolvedType == null) {
+            return null;
+        }
+
+        try {
+            var artifact = new DefaultArtifact(
+                    resolvedGroupId,
+                    resolvedArtifactId,
+                    resolvedVersion,
+                    dependency.getScope(),
+                    resolvedType,
+                    resolvedClassifier,
+                    new DefaultArtifactHandler(resolvedType));
+
+            var checksum = checksumCalculator.calculateArtifactChecksum(artifact);
+            var repoInfo = checksumCalculator.getArtifactResolvedField(artifact);
+            if (checksum == null
+                    || checksum.isBlank()
+                    || repoInfo == null
+                    || repoInfo.getResolvedUrl() == null
+                    || repoInfo.getResolvedUrl().getValue() == null
+                    || repoInfo.getResolvedUrl().getValue().isBlank()) {
+                return null;
+            }
+
+            return new Pom(
+                    GroupId.of(resolvedGroupId),
+                    ArtifactId.of(resolvedArtifactId),
+                    VersionNumber.of(resolvedVersion),
+                    null,
+                    repoInfo.getResolvedUrl(),
+                    repoInfo.getRepositoryId(),
+                    checksumCalculator.getChecksumAlgorithm(),
+                    checksum,
+                    null);
+        } catch (RuntimeException e) {
+            PluginLogManager.getLog()
+                    .warn(String.format(
+                            "Could not resolve managed metadata artifact %s:%s:%s:%s",
+                            resolvedGroupId, resolvedArtifactId, resolvedType, resolvedVersion));
+            return null;
+        }
+    }
+
+    private boolean isManagedMetadataType(String type) {
+        return "properties".equals(type) || "json".equals(type);
+    }
+
+    private boolean shouldIncludeManagedJarArtifact(MavenProject project, Dependency dependency) {
+        if (project == null || dependency == null || dependency.getGroupId() == null) {
+            return false;
+        }
+        boolean quarkusPlatformBom = "io.quarkus.platform".equals(project.getGroupId())
+                && "quarkus-bom".equals(project.getArtifactId());
+        boolean jarType = dependency.getType() == null || "jar".equals(dependency.getType());
+        return quarkusPlatformBom
+                && jarType
+                && dependency.getClassifier() == null
+                && dependency.getGroupId().startsWith("io.quarkus");
     }
 }

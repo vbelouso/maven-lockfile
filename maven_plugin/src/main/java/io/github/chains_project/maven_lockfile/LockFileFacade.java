@@ -9,8 +9,11 @@ import io.github.chains_project.maven_lockfile.graph.DependencyGraph;
 import io.github.chains_project.maven_lockfile.reporting.PluginLogManager;
 import io.github.chains_project.maven_lockfile.resolvers.BomResolver;
 import io.github.chains_project.maven_lockfile.resolvers.ProjectBuilder;
+import java.io.FileReader;
+import java.io.IOException;
 import java.nio.file.Path;
 import java.util.*;
+import java.util.function.Consumer;
 import java.util.stream.Collectors;
 import java.util.stream.StreamSupport;
 import org.apache.maven.artifact.Artifact;
@@ -23,6 +26,7 @@ import org.apache.maven.execution.MavenSession;
 import org.apache.maven.model.Dependency;
 import org.apache.maven.model.Extension;
 import org.apache.maven.model.Plugin;
+import org.apache.maven.model.io.xpp3.MavenXpp3Reader;
 import org.apache.maven.project.DefaultProjectBuildingRequest;
 import org.apache.maven.project.MavenProject;
 import org.apache.maven.project.ProjectBuildingRequest;
@@ -30,6 +34,7 @@ import org.apache.maven.shared.dependency.graph.DependencyCollectorBuilder;
 import org.apache.maven.shared.dependency.graph.DependencyCollectorBuilderException;
 import org.apache.maven.shared.dependency.graph.DependencyNode;
 import org.apache.maven.shared.dependency.graph.traversal.DependencyNodeVisitor;
+import org.codehaus.plexus.util.xml.pull.XmlPullParserException;
 import org.eclipse.aether.RepositorySystem;
 import org.eclipse.aether.RepositorySystemSession;
 import org.eclipse.aether.collection.CollectRequest;
@@ -286,7 +291,7 @@ public class LockFileFacade {
         BomResolver bomResolver =
                 new BomResolver(session, rootProject.getRemoteArtifactRepositories(), checksumCalculator);
 
-        graph.getDependencySet().forEach(node -> {
+        visitAllNodeInstances(graph.getRoots(), node -> {
             var projectOptional = builder.buildFromGav(
                     node.getGroupId().getValue(),
                     node.getArtifactId().getValue(),
@@ -301,13 +306,9 @@ public class LockFileFacade {
             }
             var mavenProject = projectOptional.get();
 
-            if (mavenProject.hasParent()) {
-                PluginLogManager.getLog().debug(String.format("Writting parent POM for dependency %s", node));
-
-                // Optimization, not to resolve parent if already resolved
-                // It has to be written in full form before lockfile v2
-                Pom pom = constructRecursivePom(mavenProject.getParent(), session, checksumCalculator);
-                node.setParentPom(pom);
+            Pom parentPom = resolveParentPomForDependency(mavenProject, session, checksumCalculator, builder);
+            if (parentPom != null) {
+                node.setParentPom(parentPom);
             }
 
             Set<Pom> boms = bomResolver.resolveForProject(mavenProject);
@@ -315,6 +316,22 @@ public class LockFileFacade {
                 node.setBoms(boms);
             }
         });
+    }
+
+    private static void visitAllNodeInstances(
+            Set<io.github.chains_project.maven_lockfile.graph.DependencyNode> roots,
+            Consumer<io.github.chains_project.maven_lockfile.graph.DependencyNode> visitor) {
+        Set<io.github.chains_project.maven_lockfile.graph.DependencyNode> visitedByIdentity =
+                Collections.newSetFromMap(new IdentityHashMap<>());
+        Deque<io.github.chains_project.maven_lockfile.graph.DependencyNode> queue = new ArrayDeque<>(roots);
+        while (!queue.isEmpty()) {
+            var current = queue.poll();
+            if (!visitedByIdentity.add(current)) {
+                continue;
+            }
+            visitor.accept(current);
+            queue.addAll(current.getChildren());
+        }
     }
 
     private static Set<MavenPlugin> getAllPlugins(
@@ -627,5 +644,191 @@ public class LockFileFacade {
 
     private static boolean isSpecialVersion(String version) {
         return "RELEASE".equals(version) || "LATEST".equals(version);
+    }
+
+    private static Pom resolveParentPomForDependency(
+            MavenProject mavenProject,
+            MavenSession session,
+            AbstractChecksumCalculator checksumCalculator,
+            ProjectBuilder builder) {
+        if (mavenProject.hasParent() && mavenProject.getParent() != null) {
+            PluginLogManager.getLog()
+                    .debug(String.format("Writting parent POM for dependency %s", mavenProject.getArtifact()));
+            return constructRecursivePom(mavenProject.getParent(), session, checksumCalculator);
+        }
+
+        org.apache.maven.model.Parent parentModel = null;
+        if (mavenProject.getModel() != null) {
+            parentModel = mavenProject.getModel().getParent();
+        }
+        if (parentModel == null && mavenProject.getOriginalModel() != null) {
+            parentModel = mavenProject.getOriginalModel().getParent();
+        }
+        if (parentModel == null) {
+            parentModel = readParentFromPomFile(mavenProject);
+        }
+        if (parentModel == null) {
+            parentModel = readParentFromLocalRepository(
+                    mavenProject.getGroupId(),
+                    mavenProject.getArtifactId(),
+                    mavenProject.getVersion(),
+                    session);
+        }
+        if (parentModel == null) {
+            return null;
+        }
+
+        String parentGroupId = resolvePlaceholder(parentModel.getGroupId(), mavenProject);
+        String parentArtifactId = resolvePlaceholder(parentModel.getArtifactId(), mavenProject);
+        String parentVersion = resolvePlaceholder(parentModel.getVersion(), mavenProject);
+
+        if (containsPlaceholder(parentGroupId) || containsPlaceholder(parentArtifactId) || containsPlaceholder(parentVersion)) {
+            PluginLogManager.getLog()
+                    .warn(String.format(
+                            "Could not resolve parent placeholders for %s parent=%s:%s:%s",
+                            mavenProject.getArtifact(),
+                            parentGroupId,
+                            parentArtifactId,
+                            parentVersion));
+            return null;
+        }
+
+        var parentProjectOptional = builder.buildFromGav(parentGroupId, parentArtifactId, parentVersion);
+        if (parentProjectOptional.isEmpty()) {
+            PluginLogManager.getLog()
+                    .warn(String.format(
+                            "Could not build parent project for dependency %s parent=%s:%s:%s",
+                            mavenProject.getArtifact(),
+                            parentGroupId,
+                            parentArtifactId,
+                            parentVersion));
+            return null;
+        }
+
+        PluginLogManager.getLog()
+                .debug(String.format(
+                        "Resolved parent via model fallback for dependency %s -> %s:%s:%s",
+                        mavenProject.getArtifact(),
+                        parentGroupId,
+                        parentArtifactId,
+                        parentVersion));
+        return constructRecursivePom(parentProjectOptional.get(), session, checksumCalculator);
+    }
+
+    private static org.apache.maven.model.Parent readParentFromPomFile(MavenProject project) {
+        if (project.getFile() == null || !project.getFile().isFile()) {
+            return null;
+        }
+        return readParentFromPomPath(project.getFile().toPath());
+    }
+
+    private static org.apache.maven.model.Parent readParentFromLocalRepository(
+            String groupId, String artifactId, String version, MavenSession session) {
+        if (groupId == null || artifactId == null || version == null) {
+            return null;
+        }
+        @SuppressWarnings("deprecation")
+        var localRepoBase = session.getRepositorySession().getLocalRepository().getBasedir();
+        if (localRepoBase == null) {
+            return null;
+        }
+        var pomPath = localRepoBase.toPath()
+                .resolve(groupId.replace(".", "/"))
+                .resolve(artifactId)
+                .resolve(version)
+                .resolve(artifactId + "-" + version + ".pom");
+        return readParentFromPomPath(pomPath);
+    }
+
+    private static org.apache.maven.model.Parent readParentFromPomPath(Path pomPath) {
+        if (pomPath == null || !pomPath.toFile().isFile()) {
+            return null;
+        }
+        try (FileReader reader = new FileReader(pomPath.toFile())) {
+            MavenXpp3Reader xpp3Reader = new MavenXpp3Reader();
+            var model = xpp3Reader.read(reader);
+            return model.getParent();
+        } catch (IOException | XmlPullParserException e) {
+            PluginLogManager.getLog()
+                    .debug(String.format("Could not read parent from pom file %s: %s", pomPath, e.getMessage()));
+            return null;
+        }
+    }
+
+    private static boolean containsPlaceholder(String value) {
+        return value != null && value.contains("${") && value.contains("}");
+    }
+
+    private static String resolvePlaceholder(String value, MavenProject project) {
+        if (value == null) {
+            return null;
+        }
+        String current = value;
+        for (int i = 0; i < 5; i++) {
+            if (!(current.startsWith("${") && current.endsWith("}"))) {
+                return current;
+            }
+            String propertyName = current.substring(2, current.length() - 1);
+            String resolved = resolveProperty(propertyName, project);
+            if (resolved == null || resolved.equals(current)) {
+                return current;
+            }
+            current = resolved;
+        }
+        return current;
+    }
+
+    private static String resolveProperty(String propertyName, MavenProject project) {
+        if ("project.version".equals(propertyName) || "pom.version".equals(propertyName)) {
+            if (project.getVersion() != null) {
+                return project.getVersion();
+            }
+            if (project.getModel() != null && project.getModel().getVersion() != null) {
+                return project.getModel().getVersion();
+            }
+            if (project.getOriginalModel() != null && project.getOriginalModel().getVersion() != null) {
+                return project.getOriginalModel().getVersion();
+            }
+        }
+
+        if ("project.groupId".equals(propertyName) || "pom.groupId".equals(propertyName)) {
+            if (project.getGroupId() != null) {
+                return project.getGroupId();
+            }
+            if (project.getModel() != null && project.getModel().getGroupId() != null) {
+                return project.getModel().getGroupId();
+            }
+            if (project.getOriginalModel() != null && project.getOriginalModel().getGroupId() != null) {
+                return project.getOriginalModel().getGroupId();
+            }
+        }
+
+        if ("project.artifactId".equals(propertyName) || "pom.artifactId".equals(propertyName)) {
+            if (project.getArtifactId() != null) {
+                return project.getArtifactId();
+            }
+            if (project.getModel() != null && project.getModel().getArtifactId() != null) {
+                return project.getModel().getArtifactId();
+            }
+            if (project.getOriginalModel() != null && project.getOriginalModel().getArtifactId() != null) {
+                return project.getOriginalModel().getArtifactId();
+            }
+        }
+
+        if (project.getModel() != null && project.getModel().getProperties() != null) {
+            String resolved = project.getModel().getProperties().getProperty(propertyName);
+            if (resolved != null) {
+                return resolved;
+            }
+        }
+
+        if (project.getOriginalModel() != null && project.getOriginalModel().getProperties() != null) {
+            String resolved = project.getOriginalModel().getProperties().getProperty(propertyName);
+            if (resolved != null) {
+                return resolved;
+            }
+        }
+
+        return null;
     }
 }
