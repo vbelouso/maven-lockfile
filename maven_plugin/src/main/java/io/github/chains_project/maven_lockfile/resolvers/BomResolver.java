@@ -297,6 +297,18 @@ public class BomResolver {
                 return null;
             }
 
+            // Resolve parent POM chain so Hermeto downloads parent POMs needed for
+            // offline artifact descriptor resolution (e.g. quarkus-relocations-parent).
+            Pom parentPom = null;
+            var mavenProjectOpt = new ProjectBuilder(session, repositories)
+                    .buildFromGav(resolvedGroupId, resolvedArtifactId, resolvedVersion);
+            if (mavenProjectOpt.isPresent()) {
+                MavenProject mp = mavenProjectOpt.get();
+                if (mp.hasParent() && mp.getParent() != null) {
+                    parentPom = resolveBomParents(mp.getParent());
+                }
+            }
+
             return new Pom(
                     GroupId.of(resolvedGroupId),
                     ArtifactId.of(resolvedArtifactId),
@@ -306,7 +318,7 @@ public class BomResolver {
                     repoInfo.getRepositoryId(),
                     checksumCalculator.getChecksumAlgorithm(),
                     checksum,
-                    null);
+                    parentPom);
         } catch (RuntimeException e) {
             PluginLogManager.getLog()
                     .warn(String.format(
