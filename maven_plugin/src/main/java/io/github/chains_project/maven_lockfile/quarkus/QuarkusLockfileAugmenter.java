@@ -13,6 +13,7 @@ import io.github.chains_project.maven_lockfile.data.VersionNumber;
 import io.github.chains_project.maven_lockfile.graph.DependencyGraph;
 import io.github.chains_project.maven_lockfile.graph.DependencyNode;
 import io.github.chains_project.maven_lockfile.reporting.PluginLogManager;
+import java.util.ArrayList;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Set;
@@ -149,6 +150,13 @@ public class QuarkusLockfileAugmenter implements LockfileGraphAugmenter {
         }
         collectRequest.setRepositories(repositories);
 
+        // Apply project's dependencyManagement (including Quarkus BOM) so that
+        // version mediation produces the same artifact versions Quarkus uses at build time.
+        List<Dependency> managedDeps = toAetherManagedDeps(project);
+        if (!managedDeps.isEmpty()) {
+            collectRequest.setManagedDependencies(managedDeps);
+        }
+
         DependencyRequest dependencyRequest = new DependencyRequest(
                 collectRequest, DependencyFilterUtils.classpathFilter(JavaScopes.COMPILE, JavaScopes.RUNTIME));
 
@@ -168,6 +176,24 @@ public class QuarkusLockfileAugmenter implements LockfileGraphAugmenter {
             collectNodes(result.getRoot(), closure);
         }
         return closure;
+    }
+
+    private List<Dependency> toAetherManagedDeps(MavenProject project) {
+        List<Dependency> managed = new ArrayList<>();
+        if (project.getDependencyManagement() == null
+                || project.getDependencyManagement().getDependencies() == null) {
+            return managed;
+        }
+        for (org.apache.maven.model.Dependency d : project.getDependencyManagement().getDependencies()) {
+            if (d.getGroupId() == null || d.getArtifactId() == null || d.getVersion() == null) {
+                continue;
+            }
+            String type = d.getType() != null ? d.getType() : "jar";
+            org.eclipse.aether.artifact.Artifact a = new org.eclipse.aether.artifact.DefaultArtifact(
+                    d.getGroupId(), d.getArtifactId(), d.getClassifier(), type, d.getVersion());
+            managed.add(new Dependency(a, d.getScope() != null ? d.getScope() : JavaScopes.COMPILE));
+        }
+        return managed;
     }
 
     private void collectNodes(org.eclipse.aether.graph.DependencyNode node, Set<MavenCoordinate> result) {
