@@ -50,6 +50,13 @@ class QuarkusProjectDetectorTest {
     }
 
     @Test
+    void detectsQuarkusPlatformGroupId() {
+        // Projects using ${quarkus.platform.group-id} resolve to io.quarkus.platform
+        MavenProject project = projectWithBuildPlugin("io.quarkus.platform", "quarkus-maven-plugin");
+        assertThat(detector.isQuarkusProject(project)).isTrue();
+    }
+
+    @Test
     void detectsWhenMultiplePluginsPresent() {
         Plugin other = plugin("org.apache.maven.plugins", "maven-compiler-plugin");
         Plugin quarkus = plugin("io.quarkus", "quarkus-maven-plugin");

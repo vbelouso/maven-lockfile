@@ -9,7 +9,11 @@ public class QuarkusProjectDetector {
             return false;
         }
         return project.getBuildPlugins().stream()
-                .anyMatch(plugin -> "io.quarkus".equals(plugin.getGroupId())
+                .anyMatch(plugin -> isQuarkusPluginGroupId(plugin.getGroupId())
                         && "quarkus-maven-plugin".equals(plugin.getArtifactId()));
+    }
+
+    private static boolean isQuarkusPluginGroupId(String groupId) {
+        return "io.quarkus".equals(groupId) || "io.quarkus.platform".equals(groupId);
     }
 }
