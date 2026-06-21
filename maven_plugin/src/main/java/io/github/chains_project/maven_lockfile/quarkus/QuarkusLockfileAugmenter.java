@@ -157,8 +157,13 @@ public class QuarkusLockfileAugmenter implements LockfileGraphAugmenter {
             collectRequest.setManagedDependencies(managedDeps);
         }
 
+        // Include provided scope: Quarkus SPI artifacts (e.g. quarkus-vertx-http-dev-ui-spi)
+        // are declared as provided in deployment artifact POMs but Maven still needs to read
+        // their POM descriptors offline, requiring their parent POM chains in the local repo.
         DependencyRequest dependencyRequest = new DependencyRequest(
-                collectRequest, DependencyFilterUtils.classpathFilter(JavaScopes.COMPILE, JavaScopes.RUNTIME));
+                collectRequest,
+                DependencyFilterUtils.classpathFilter(
+                        JavaScopes.COMPILE, JavaScopes.RUNTIME, JavaScopes.PROVIDED));
 
         DependencyResult result;
         try {
