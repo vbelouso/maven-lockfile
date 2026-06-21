@@ -32,7 +32,6 @@ import org.eclipse.aether.resolution.DependencyRequest;
 import org.eclipse.aether.resolution.DependencyResolutionException;
 import org.eclipse.aether.resolution.DependencyResult;
 import org.eclipse.aether.util.artifact.JavaScopes;
-import org.eclipse.aether.util.filter.DependencyFilterUtils;
 
 public class QuarkusLockfileAugmenter implements LockfileGraphAugmenter {
 
@@ -157,13 +156,16 @@ public class QuarkusLockfileAugmenter implements LockfileGraphAugmenter {
             collectRequest.setManagedDependencies(managedDeps);
         }
 
-        // Include provided scope: Quarkus SPI artifacts (e.g. quarkus-vertx-http-dev-ui-spi)
-        // are declared as provided in deployment artifact POMs but Maven still needs to read
-        // their POM descriptors offline, requiring their parent POM chains in the local repo.
+        // Accept all scopes except test. Quarkus SPI artifacts (e.g. quarkus-vertx-http-dev-ui-spi)
+        // are declared as provided in deployment artifact POMs. Maven needs to read their POM
+        // descriptors offline even though provided scope is not transitively resolved by default.
+        // Excluding test-only deps keeps the lockfile focused on build-time artifacts.
         DependencyRequest dependencyRequest = new DependencyRequest(
                 collectRequest,
-                DependencyFilterUtils.classpathFilter(
-                        JavaScopes.COMPILE, JavaScopes.RUNTIME, JavaScopes.PROVIDED));
+                (node, parents) -> {
+                    org.eclipse.aether.graph.Dependency dep = node.getDependency();
+                    return dep == null || !JavaScopes.TEST.equals(dep.getScope());
+                });
 
         DependencyResult result;
         try {
