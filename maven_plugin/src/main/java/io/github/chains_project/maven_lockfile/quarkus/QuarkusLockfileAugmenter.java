@@ -219,17 +219,35 @@ public class QuarkusLockfileAugmenter implements LockfileGraphAugmenter {
 
     private DependencyNode resolveToNode(MavenCoordinate coord, AbstractChecksumCalculator checksumCalculator) {
         try {
+            String effectiveType = coord.getType();
             Artifact artifact = new DefaultArtifact(
                     coord.getGroupId(),
                     coord.getArtifactId(),
                     coord.getVersion(),
                     "compile",
-                    coord.getType(),
+                    effectiveType,
                     coord.getClassifier(),
-                    new DefaultArtifactHandler(coord.getType()));
+                    new DefaultArtifactHandler(effectiveType));
 
             String checksum = checksumCalculator.calculateArtifactChecksum(artifact);
             RepositoryInformation repoInfo = checksumCalculator.getArtifactResolvedField(artifact);
+
+            // Relocation artifacts have only a POM, no JAR. Fall back to type=pom so
+            // resolveParentsAndBomsForDependencies picks up their parent POM chain
+            // (e.g. quarkus-relocations-parent) which Hermeto needs for offline builds.
+            if ((checksum == null || checksum.isBlank()) && !"pom".equals(effectiveType)) {
+                effectiveType = "pom";
+                artifact = new DefaultArtifact(
+                        coord.getGroupId(),
+                        coord.getArtifactId(),
+                        coord.getVersion(),
+                        "compile",
+                        effectiveType,
+                        coord.getClassifier(),
+                        new DefaultArtifactHandler(effectiveType));
+                checksum = checksumCalculator.calculateArtifactChecksum(artifact);
+                repoInfo = checksumCalculator.getArtifactResolvedField(artifact);
+            }
 
             if (checksum == null || checksum.isBlank()) {
                 PluginLogManager.getLog()
@@ -247,7 +265,7 @@ public class QuarkusLockfileAugmenter implements LockfileGraphAugmenter {
                     GroupId.of(coord.getGroupId()),
                     VersionNumber.of(coord.getVersion()),
                     Classifier.of(coord.getClassifier()),
-                    ArtifactType.of(coord.getType()),
+                    ArtifactType.of(effectiveType),
                     MavenScope.COMPILE,
                     repoInfo.getResolvedUrl(),
                     repoInfo.getRepositoryId(),
