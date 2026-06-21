@@ -7,6 +7,10 @@ import io.github.chains_project.maven_lockfile.data.Config;
 import io.github.chains_project.maven_lockfile.data.Environment;
 import io.github.chains_project.maven_lockfile.data.LockFile;
 import io.github.chains_project.maven_lockfile.data.MetaData;
+import io.github.chains_project.maven_lockfile.quarkus.ForkedQuarkusSbomResolver;
+import io.github.chains_project.maven_lockfile.quarkus.QuarkusArtifactFilter;
+import io.github.chains_project.maven_lockfile.quarkus.QuarkusLockfileAugmenter;
+import io.github.chains_project.maven_lockfile.quarkus.QuarkusProjectDetector;
 import io.github.chains_project.maven_lockfile.reporting.PluginLogManager;
 import io.github.chains_project.maven_lockfile.reporting.ValidationPhases;
 import java.io.IOException;
@@ -53,6 +57,16 @@ public class ValidateChecksumMojo extends AbstractLockfileMojo {
             AbstractChecksumCalculator checksumCalculator = getChecksumCalculator(config, true);
             LockFile lockFileFromProject = LockFileFacade.generateLockFileFromProject(
                     session, project, dependencyCollectorBuilder, checksumCalculator, metaData, repositorySystem);
+
+            if (includeQuarkus) {
+                QuarkusLockfileAugmenter augmenter = new QuarkusLockfileAugmenter(
+                        new QuarkusProjectDetector(),
+                        new ForkedQuarkusSbomResolver(),
+                        new QuarkusArtifactFilter(),
+                        checksumCalculator);
+                lockFileFromProject = augmenter.augment(lockFileFromProject, project, session, buildQuarkusConfig());
+            }
+
             for (var phase : ValidationPhases.all()) {
                 if (!phase.isEnabled(config)) continue;
                 var failure = phase.validate(lockFileFromFile, lockFileFromProject, config);

@@ -270,6 +270,22 @@ public class DependencyNode implements Comparable<DependencyNode> {
                 + ", children=" + children + ", boms=" + boms + ", parentPom=" + parentPom + "]";
     }
 
+    public static DependencyNode createExternalNode(
+            ArtifactId artifactId,
+            GroupId groupId,
+            VersionNumber version,
+            Classifier classifier,
+            ArtifactType type,
+            MavenScope scope,
+            ResolvedUrl resolved,
+            RepositoryId repositoryId,
+            String checksumAlgorithm,
+            String checksum) {
+        return new DependencyNode(
+                artifactId, groupId, version, classifier, type, scope, resolved, repositoryId,
+                checksumAlgorithm, checksum);
+    }
+
     public String getComparatorString() {
         return this.getGroupId().getValue() + "#" + this.getArtifactId().getValue() + "#"
                 + this.getVersion().getValue() + "#" + this.getChecksum();

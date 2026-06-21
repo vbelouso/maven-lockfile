@@ -7,6 +7,10 @@ import io.github.chains_project.maven_lockfile.data.Config;
 import io.github.chains_project.maven_lockfile.data.Environment;
 import io.github.chains_project.maven_lockfile.data.LockFile;
 import io.github.chains_project.maven_lockfile.data.MetaData;
+import io.github.chains_project.maven_lockfile.quarkus.ForkedQuarkusSbomResolver;
+import io.github.chains_project.maven_lockfile.quarkus.QuarkusArtifactFilter;
+import io.github.chains_project.maven_lockfile.quarkus.QuarkusLockfileAugmenter;
+import io.github.chains_project.maven_lockfile.quarkus.QuarkusProjectDetector;
 import io.github.chains_project.maven_lockfile.reporting.PluginLogManager;
 import java.io.IOException;
 import java.nio.file.Files;
@@ -60,6 +64,15 @@ public class GenerateLockFileMojo extends AbstractLockfileMojo {
             AbstractChecksumCalculator checksumCalculator = getChecksumCalculator(config);
             LockFile lockFile = LockFileFacade.generateLockFileFromProject(
                     session, project, dependencyCollectorBuilder, checksumCalculator, metaData, repositorySystem);
+
+            if (includeQuarkus) {
+                QuarkusLockfileAugmenter augmenter = new QuarkusLockfileAugmenter(
+                        new QuarkusProjectDetector(),
+                        new ForkedQuarkusSbomResolver(),
+                        new QuarkusArtifactFilter(),
+                        checksumCalculator);
+                lockFile = augmenter.augment(lockFile, project, session, buildQuarkusConfig());
+            }
 
             Path lockFilePath = LockFileFacade.getLockFilePath(project, lockfileName);
             Files.writeString(lockFilePath, JsonUtils.toJson(lockFile));

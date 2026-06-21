@@ -7,6 +7,8 @@ import io.github.chains_project.maven_lockfile.checksum.FileSystemChecksumCalcul
 import io.github.chains_project.maven_lockfile.checksum.RemoteChecksumCalculator;
 import io.github.chains_project.maven_lockfile.data.Config;
 import io.github.chains_project.maven_lockfile.data.Environment;
+import io.github.chains_project.maven_lockfile.quarkus.QuarkusLockfileConfig;
+import io.github.chains_project.maven_lockfile.quarkus.QuarkusMode;
 import org.apache.maven.execution.MavenSession;
 import org.apache.maven.plugin.AbstractMojo;
 import org.apache.maven.plugin.MojoExecution;
@@ -102,6 +104,18 @@ public abstract class AbstractLockfileMojo extends AbstractMojo {
 
     @Parameter(defaultValue = "${mojoExecution}", readonly = true)
     protected MojoExecution mojo;
+
+    @Parameter(property = "mavenLockfile.includeQuarkus", defaultValue = "false")
+    protected boolean includeQuarkus;
+
+    @Parameter(property = "mavenLockfile.quarkusModes", defaultValue = "prod,test")
+    protected String quarkusModes;
+
+    @Parameter(property = "mavenLockfile.quarkusSbomResolverTimeoutSeconds", defaultValue = "300")
+    protected int quarkusSbomResolverTimeoutSeconds;
+
+    @Parameter(property = "mavenLockfile.quarkusFailOnMissingPlugin", defaultValue = "true")
+    protected boolean quarkusFailOnMissingPlugin;
 
     protected Environment generateMetaInformation() {
         String osName = System.getProperty("os.name");
@@ -220,6 +234,11 @@ public abstract class AbstractLockfileMojo extends AbstractMojo {
                 onParentPomValidationFailure,
                 mavenExtensionsInclusion,
                 onMavenExtensionsValidationFailure);
+    }
+
+    protected QuarkusLockfileConfig buildQuarkusConfig() throws MojoExecutionException {
+        return new QuarkusLockfileConfig(
+                QuarkusMode.parse(quarkusModes), quarkusSbomResolverTimeoutSeconds, quarkusFailOnMissingPlugin);
     }
 
     protected ProjectBuildingRequest newResolveArtifactProjectBuildingRequest() throws MojoExecutionException {
