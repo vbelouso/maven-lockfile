@@ -13,6 +13,8 @@ import io.github.chains_project.maven_lockfile.data.VersionNumber;
 import io.github.chains_project.maven_lockfile.graph.DependencyGraph;
 import io.github.chains_project.maven_lockfile.graph.DependencyNode;
 import io.github.chains_project.maven_lockfile.reporting.PluginLogManager;
+import java.util.LinkedHashSet;
+import java.util.List;
 import java.util.Set;
 import org.apache.maven.artifact.Artifact;
 import org.apache.maven.artifact.DefaultArtifact;
@@ -20,6 +22,16 @@ import org.apache.maven.artifact.handler.DefaultArtifactHandler;
 import org.apache.maven.execution.MavenSession;
 import org.apache.maven.plugin.MojoExecutionException;
 import org.apache.maven.project.MavenProject;
+import org.eclipse.aether.RepositorySystem;
+import org.eclipse.aether.RepositorySystemSession;
+import org.eclipse.aether.collection.CollectRequest;
+import org.eclipse.aether.graph.Dependency;
+import org.eclipse.aether.repository.RemoteRepository;
+import org.eclipse.aether.resolution.DependencyRequest;
+import org.eclipse.aether.resolution.DependencyResolutionException;
+import org.eclipse.aether.resolution.DependencyResult;
+import org.eclipse.aether.util.artifact.JavaScopes;
+import org.eclipse.aether.util.filter.DependencyFilterUtils;
 
 public class QuarkusLockfileAugmenter implements LockfileGraphAugmenter {
 
@@ -44,6 +56,7 @@ public class QuarkusLockfileAugmenter implements LockfileGraphAugmenter {
         MavenProject project = ctx.getProject();
         MavenSession session = ctx.getSession();
         AbstractChecksumCalculator checksumCalculator = ctx.getChecksumCalculator();
+        RepositorySystem repositorySystem = ctx.getRepositorySystem();
 
         if (!detector.isQuarkusProject(project)) {
             if (config.isFailOnMissingPlugin()) {
@@ -62,8 +75,22 @@ public class QuarkusLockfileAugmenter implements LockfileGraphAugmenter {
             return;
         }
 
-        Set<MavenCoordinate> quarkusCoords = sbomResolver.resolve(project, session, config);
-        Set<MavenCoordinate> filtered = filter.filter(quarkusCoords, session, graph.getDependencySet());
+        // Step 1: get top-level Quarkus artifacts from SBOM
+        Set<MavenCoordinate> sbomCoords = sbomResolver.resolve(project, session, config);
+        PluginLogManager.getLog()
+                .info(String.format("[maven-lockfile] SBOM yielded %d Quarkus coordinates.", sbomCoords.size()));
+
+        // Step 2: resolve full Maven transitive closure of all SBOM artifacts in one
+        // Aether call so that internal Quarkus artifacts (e.g. quarkus-vertx-http-dev-ui-spi)
+        // and their parent POM chains are captured, even when absent from the SBOM itself.
+        Set<MavenCoordinate> fullClosure = resolveTransitiveClosure(
+                sbomCoords, project, session, repositorySystem);
+        PluginLogManager.getLog()
+                .info(String.format(
+                        "[maven-lockfile] Transitive closure of SBOM: %d artifacts.", fullClosure.size()));
+
+        // Step 3: remove reactor modules and artifacts already in the existing Maven graph
+        Set<MavenCoordinate> filtered = filter.filter(fullClosure, session, graph.getDependencySet());
 
         if (filtered.isEmpty()) {
             PluginLogManager.getLog()
@@ -86,14 +113,74 @@ public class QuarkusLockfileAugmenter implements LockfileGraphAugmenter {
 
         PluginLogManager.getLog()
                 .info(String.format(
-                        "[maven-lockfile] Quarkus augmentation: added=%d unresolved=%d total_candidates=%d",
-                        added, unresolved, filtered.size()));
+                        "[maven-lockfile] Quarkus augmentation: added=%d unresolved=%d filtered=%d sbom=%d closure=%d",
+                        added, unresolved, filtered.size(), sbomCoords.size(), fullClosure.size()));
         if (unresolved > 0) {
             PluginLogManager.getLog()
                     .warn(String.format(
-                            "[maven-lockfile] %d Quarkus artifact(s) could not be resolved and were skipped."
-                                    + " Check WARN lines above for details.",
+                            "[maven-lockfile] %d Quarkus artifact(s) could not be resolved and were skipped.",
                             unresolved));
+        }
+    }
+
+    private Set<MavenCoordinate> resolveTransitiveClosure(
+            Set<MavenCoordinate> sbomCoords,
+            MavenProject project,
+            MavenSession session,
+            RepositorySystem repositorySystem)
+            throws MojoExecutionException {
+
+        if (sbomCoords.isEmpty()) {
+            return new LinkedHashSet<>();
+        }
+
+        RepositorySystemSession repoSession = session.getRepositorySession();
+        List<RemoteRepository> repositories = project.getRemoteProjectRepositories();
+
+        CollectRequest collectRequest = new CollectRequest();
+        for (MavenCoordinate coord : sbomCoords) {
+            org.eclipse.aether.artifact.Artifact aetherArtifact = new org.eclipse.aether.artifact.DefaultArtifact(
+                    coord.getGroupId(),
+                    coord.getArtifactId(),
+                    coord.getClassifier(),
+                    coord.getType(),
+                    coord.getVersion());
+            collectRequest.addDependency(new Dependency(aetherArtifact, JavaScopes.COMPILE));
+        }
+        collectRequest.setRepositories(repositories);
+
+        DependencyRequest dependencyRequest = new DependencyRequest(
+                collectRequest, DependencyFilterUtils.classpathFilter(JavaScopes.COMPILE, JavaScopes.RUNTIME));
+
+        DependencyResult result;
+        try {
+            result = repositorySystem.resolveDependencies(repoSession, dependencyRequest);
+        } catch (DependencyResolutionException e) {
+            // Partial results are still useful — log and continue with what resolved.
+            PluginLogManager.getLog()
+                    .warn("[maven-lockfile] Transitive resolution had errors (partial results used): "
+                            + e.getMessage());
+            result = e.getResult();
+        }
+
+        Set<MavenCoordinate> closure = new LinkedHashSet<>();
+        if (result != null && result.getRoot() != null) {
+            collectNodes(result.getRoot(), closure);
+        }
+        return closure;
+    }
+
+    private void collectNodes(org.eclipse.aether.graph.DependencyNode node, Set<MavenCoordinate> result) {
+        for (org.eclipse.aether.graph.DependencyNode child : node.getChildren()) {
+            org.eclipse.aether.artifact.Artifact a = child.getArtifact();
+            if (a != null) {
+                String type = (a.getExtension() != null && !a.getExtension().isEmpty()) ? a.getExtension() : "jar";
+                String classifier = (a.getClassifier() != null && !a.getClassifier().isEmpty())
+                        ? a.getClassifier()
+                        : null;
+                result.add(new MavenCoordinate(a.getGroupId(), a.getArtifactId(), a.getVersion(), type, classifier));
+                collectNodes(child, result);
+            }
         }
     }
 

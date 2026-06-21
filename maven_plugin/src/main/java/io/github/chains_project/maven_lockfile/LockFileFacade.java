@@ -161,7 +161,7 @@ public class LockFileFacade {
 
         // Run all augmenters before parent/BOM enrichment so their nodes are covered too.
         if (!augmenters.isEmpty()) {
-            AugmenterContext ctx = new AugmenterContext(project, session, checksumCalculator);
+            AugmenterContext ctx = new AugmenterContext(project, session, checksumCalculator, repositorySystem);
             for (LockfileGraphAugmenter augmenter : augmenters) {
                 try {
                     augmenter.augment(dependencyGraph, ctx);
