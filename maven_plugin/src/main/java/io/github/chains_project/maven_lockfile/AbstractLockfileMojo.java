@@ -7,8 +7,14 @@ import io.github.chains_project.maven_lockfile.checksum.FileSystemChecksumCalcul
 import io.github.chains_project.maven_lockfile.checksum.RemoteChecksumCalculator;
 import io.github.chains_project.maven_lockfile.data.Config;
 import io.github.chains_project.maven_lockfile.data.Environment;
+import io.github.chains_project.maven_lockfile.quarkus.ForkedQuarkusSbomResolver;
+import io.github.chains_project.maven_lockfile.quarkus.QuarkusArtifactFilter;
+import io.github.chains_project.maven_lockfile.quarkus.QuarkusLockfileAugmenter;
 import io.github.chains_project.maven_lockfile.quarkus.QuarkusLockfileConfig;
 import io.github.chains_project.maven_lockfile.quarkus.QuarkusMode;
+import io.github.chains_project.maven_lockfile.quarkus.QuarkusProjectDetector;
+import java.util.Collections;
+import java.util.List;
 import org.apache.maven.execution.MavenSession;
 import org.apache.maven.plugin.AbstractMojo;
 import org.apache.maven.plugin.MojoExecution;
@@ -236,9 +242,17 @@ public abstract class AbstractLockfileMojo extends AbstractMojo {
                 onMavenExtensionsValidationFailure);
     }
 
-    protected QuarkusLockfileConfig buildQuarkusConfig() throws MojoExecutionException {
-        return new QuarkusLockfileConfig(
+    protected List<LockfileGraphAugmenter> buildAugmenters() throws MojoExecutionException {
+        if (!includeQuarkus) {
+            return Collections.emptyList();
+        }
+        QuarkusLockfileConfig quarkusConfig = new QuarkusLockfileConfig(
                 QuarkusMode.parse(quarkusModes), quarkusSbomResolverTimeoutSeconds, quarkusFailOnMissingPlugin);
+        return Collections.singletonList(new QuarkusLockfileAugmenter(
+                new QuarkusProjectDetector(),
+                new ForkedQuarkusSbomResolver(),
+                new QuarkusArtifactFilter(),
+                quarkusConfig));
     }
 
     protected ProjectBuildingRequest newResolveArtifactProjectBuildingRequest() throws MojoExecutionException {

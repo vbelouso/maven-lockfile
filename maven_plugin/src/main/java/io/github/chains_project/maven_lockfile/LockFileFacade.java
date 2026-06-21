@@ -14,6 +14,8 @@ import java.io.IOException;
 import java.nio.file.Path;
 import java.util.*;
 import java.util.function.Consumer;
+import java.util.function.Predicate;
+import java.util.List;
 import java.util.stream.Collectors;
 import java.util.stream.StreamSupport;
 import org.apache.maven.artifact.Artifact;
@@ -122,6 +124,19 @@ public class LockFileFacade {
             AbstractChecksumCalculator checksumCalculator,
             MetaData metadata,
             RepositorySystem repositorySystem) {
+        return generateLockFileFromProject(
+                session, project, dependencyCollectorBuilder, checksumCalculator,
+                metadata, repositorySystem, Collections.emptyList());
+    }
+
+    public static LockFile generateLockFileFromProject(
+            MavenSession session,
+            MavenProject project,
+            DependencyCollectorBuilder dependencyCollectorBuilder,
+            AbstractChecksumCalculator checksumCalculator,
+            MetaData metadata,
+            RepositorySystem repositorySystem,
+            List<LockfileGraphAugmenter> augmenters) {
         PluginLogManager.getLog().info(String.format("Generating lock file for project %s", project.getArtifactId()));
         Config config = metadata.getConfig();
         Set<MavenPlugin> plugins = new TreeSet<>();
@@ -135,7 +150,6 @@ public class LockFileFacade {
                     project, session, dependencyCollectorBuilder, checksumCalculator, repositorySystem, config);
         }
 
-        // Get all the artifacts for the dependencies in the project
         DependencyGraph dependencyGraph = createDependencyGraph(
                 project,
                 session,
@@ -145,12 +159,27 @@ public class LockFileFacade {
                 null,
                 config.isReduced());
 
-        var roots = dependencyGraph.getRoots();
+        // Run all augmenters before parent/BOM enrichment so their nodes are covered too.
+        if (!augmenters.isEmpty()) {
+            AugmenterContext ctx = new AugmenterContext(project, session, checksumCalculator);
+            for (LockfileGraphAugmenter augmenter : augmenters) {
+                try {
+                    augmenter.augment(dependencyGraph, ctx);
+                } catch (org.apache.maven.plugin.MojoExecutionException e) {
+                    throw new RuntimeException(e.getMessage(), e);
+                }
+            }
+        }
+
         var pom = constructRecursivePom(project, session, checksumCalculator);
 
+        // Parent/BOM enrichment runs exactly once over the fully augmented graph.
         if (config.isIncludeParentPom() || config.isIncludeBoms()) {
             resolveParentsAndBomsForDependencies(dependencyGraph, session, project, checksumCalculator);
         }
+
+        // Roots captured after augmentation and enrichment.
+        var roots = dependencyGraph.getRoots();
         Set<Pom> boms = config.isIncludeBoms() ? resolveBoms(session, project, checksumCalculator) : new TreeSet<>();
 
         return new LockFile(

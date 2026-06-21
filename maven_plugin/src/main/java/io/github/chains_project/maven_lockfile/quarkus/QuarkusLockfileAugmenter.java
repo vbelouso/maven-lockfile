@@ -1,20 +1,19 @@
 package io.github.chains_project.maven_lockfile.quarkus;
 
+import io.github.chains_project.maven_lockfile.AugmenterContext;
+import io.github.chains_project.maven_lockfile.LockfileGraphAugmenter;
 import io.github.chains_project.maven_lockfile.checksum.AbstractChecksumCalculator;
 import io.github.chains_project.maven_lockfile.checksum.RepositoryInformation;
 import io.github.chains_project.maven_lockfile.data.ArtifactId;
 import io.github.chains_project.maven_lockfile.data.ArtifactType;
 import io.github.chains_project.maven_lockfile.data.Classifier;
 import io.github.chains_project.maven_lockfile.data.GroupId;
-import io.github.chains_project.maven_lockfile.data.LockFile;
 import io.github.chains_project.maven_lockfile.data.MavenScope;
-import io.github.chains_project.maven_lockfile.data.MetaData;
 import io.github.chains_project.maven_lockfile.data.VersionNumber;
+import io.github.chains_project.maven_lockfile.graph.DependencyGraph;
 import io.github.chains_project.maven_lockfile.graph.DependencyNode;
 import io.github.chains_project.maven_lockfile.reporting.PluginLogManager;
-import java.util.Comparator;
 import java.util.Set;
-import java.util.TreeSet;
 import org.apache.maven.artifact.Artifact;
 import org.apache.maven.artifact.DefaultArtifact;
 import org.apache.maven.artifact.handler.DefaultArtifactHandler;
@@ -22,27 +21,29 @@ import org.apache.maven.execution.MavenSession;
 import org.apache.maven.plugin.MojoExecutionException;
 import org.apache.maven.project.MavenProject;
 
-public class QuarkusLockfileAugmenter {
+public class QuarkusLockfileAugmenter implements LockfileGraphAugmenter {
 
     private final QuarkusProjectDetector detector;
     private final ForkedQuarkusSbomResolver sbomResolver;
     private final QuarkusArtifactFilter filter;
-    private final AbstractChecksumCalculator checksumCalculator;
+    private final QuarkusLockfileConfig config;
 
     public QuarkusLockfileAugmenter(
             QuarkusProjectDetector detector,
             ForkedQuarkusSbomResolver sbomResolver,
             QuarkusArtifactFilter filter,
-            AbstractChecksumCalculator checksumCalculator) {
+            QuarkusLockfileConfig config) {
         this.detector = detector;
         this.sbomResolver = sbomResolver;
         this.filter = filter;
-        this.checksumCalculator = checksumCalculator;
+        this.config = config;
     }
 
-    public LockFile augment(
-            LockFile lockFile, MavenProject project, MavenSession session, QuarkusLockfileConfig config)
-            throws MojoExecutionException {
+    @Override
+    public void augment(DependencyGraph graph, AugmenterContext ctx) throws MojoExecutionException {
+        MavenProject project = ctx.getProject();
+        MavenSession session = ctx.getSession();
+        AbstractChecksumCalculator checksumCalculator = ctx.getChecksumCalculator();
 
         if (!detector.isQuarkusProject(project)) {
             if (config.isFailOnMissingPlugin()) {
@@ -58,50 +59,45 @@ public class QuarkusLockfileAugmenter {
                             "[maven-lockfile] includeQuarkus=true but module '%s' has no applied "
                                     + "io.quarkus:quarkus-maven-plugin. Skipping Quarkus augmentation.",
                             project.getArtifactId()));
-            return lockFile;
+            return;
         }
 
         Set<MavenCoordinate> quarkusCoords = sbomResolver.resolve(project, session, config);
-        Set<MavenCoordinate> filtered = filter.filter(quarkusCoords, session, lockFile.getDependencies());
+        Set<MavenCoordinate> filtered = filter.filter(quarkusCoords, session, graph.getDependencySet());
 
         if (filtered.isEmpty()) {
             PluginLogManager.getLog()
                     .info("[maven-lockfile] No additional Quarkus build-time artifacts to merge.");
-            return lockFile;
+            return;
+        }
+
+        int added = 0;
+        int unresolved = 0;
+
+        for (MavenCoordinate coord : filtered) {
+            DependencyNode node = resolveToNode(coord, checksumCalculator);
+            if (node != null) {
+                graph.addRoot(node);
+                added++;
+            } else {
+                unresolved++;
+            }
         }
 
         PluginLogManager.getLog()
                 .info(String.format(
-                        "[maven-lockfile] Merging %d Quarkus build-time artifacts into lockfile.",
-                        filtered.size()));
-
-        Set<DependencyNode> quarkusNodes =
-                new TreeSet<>(Comparator.comparing(DependencyNode::getComparatorString));
-        for (MavenCoordinate coord : filtered) {
-            DependencyNode node = resolveToNode(coord);
-            if (node != null) {
-                quarkusNodes.add(node);
-            }
+                        "[maven-lockfile] Quarkus augmentation: added=%d unresolved=%d total_candidates=%d",
+                        added, unresolved, filtered.size()));
+        if (unresolved > 0) {
+            PluginLogManager.getLog()
+                    .warn(String.format(
+                            "[maven-lockfile] %d Quarkus artifact(s) could not be resolved and were skipped."
+                                    + " Check WARN lines above for details.",
+                            unresolved));
         }
-
-        Set<DependencyNode> augmented =
-                new TreeSet<>(Comparator.comparing(DependencyNode::getComparatorString));
-        augmented.addAll(lockFile.getDependencies());
-        augmented.addAll(quarkusNodes);
-
-        return new LockFile(
-                lockFile.getGroupId(),
-                lockFile.getName(),
-                lockFile.getVersion(),
-                lockFile.getPom(),
-                augmented,
-                lockFile.getMavenPlugins(),
-                lockFile.getMavenExtensions(),
-                new MetaData(lockFile.getEnvironment(), lockFile.getConfig()),
-                lockFile.getBoms());
     }
 
-    private DependencyNode resolveToNode(MavenCoordinate coord) {
+    private DependencyNode resolveToNode(MavenCoordinate coord, AbstractChecksumCalculator checksumCalculator) {
         try {
             Artifact artifact = new DefaultArtifact(
                     coord.getGroupId(),
@@ -117,12 +113,12 @@ public class QuarkusLockfileAugmenter {
 
             if (checksum == null || checksum.isBlank()) {
                 PluginLogManager.getLog()
-                        .warn("[maven-lockfile] Could not compute checksum for Quarkus artifact: " + coord);
+                        .warn("[maven-lockfile] No checksum for Quarkus artifact: " + coord);
                 return null;
             }
             if (repoInfo == null) {
                 PluginLogManager.getLog()
-                        .warn("[maven-lockfile] Could not resolve repository info for Quarkus artifact: " + coord);
+                        .warn("[maven-lockfile] No repository info for Quarkus artifact: " + coord);
                 return null;
             }
 

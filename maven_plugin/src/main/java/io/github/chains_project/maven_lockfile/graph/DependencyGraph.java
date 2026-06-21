@@ -28,7 +28,15 @@ public class DependencyGraph {
     }
 
     private DependencyGraph(Set<DependencyNode> graph) {
-        this.graph = graph == null ? Set.of() : graph;
+        TreeSet<DependencyNode> mutable = new TreeSet<>(Comparator.comparing(DependencyNode::getComparatorString));
+        if (graph != null) {
+            mutable.addAll(graph);
+        }
+        this.graph = mutable;
+    }
+
+    public void addRoot(DependencyNode node) {
+        graph.add(node);
     }
 
     /**
