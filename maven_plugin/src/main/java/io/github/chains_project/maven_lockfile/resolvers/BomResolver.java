@@ -299,13 +299,14 @@ public class BomResolver {
 
             // Resolve parent POM chain so Hermeto downloads parent POMs needed for
             // offline artifact descriptor resolution (e.g. quarkus-relocations-parent).
+            // Uses a flat (non-recursive) walk to avoid triggering BOM processing loops.
             Pom parentPom = null;
             var mavenProjectOpt = new ProjectBuilder(session, repositories)
                     .buildFromGav(resolvedGroupId, resolvedArtifactId, resolvedVersion);
             if (mavenProjectOpt.isPresent()) {
                 MavenProject mp = mavenProjectOpt.get();
                 if (mp.hasParent() && mp.getParent() != null) {
-                    parentPom = resolveBomParents(mp.getParent());
+                    parentPom = buildFlatParentChain(mp.getParent());
                 }
             }
 
@@ -326,6 +327,21 @@ public class BomResolver {
                             resolvedGroupId, resolvedArtifactId, resolvedType, resolvedVersion));
             return null;
         }
+    }
+
+    private Pom buildFlatParentChain(MavenProject start) {
+        List<MavenProject> projects = new ArrayList<>();
+        MavenProject current = start;
+        while (current != null) {
+            projects.add(current);
+            current = current.hasParent() ? current.getParent() : null;
+        }
+        Collections.reverse(projects);
+        Pom chain = null;
+        for (MavenProject p : projects) {
+            chain = mavenProjectToBom(p, checksumCalculator, chain);
+        }
+        return chain;
     }
 
     private boolean isManagedMetadataType(String type) {
