@@ -77,6 +77,12 @@ public class QuarkusLockfileAugmenter implements LockfileGraphAugmenter {
 
         // Step 1: get top-level Quarkus artifacts from SBOM
         Set<MavenCoordinate> sbomCoords = sbomResolver.resolve(project, session, config);
+
+        // Add deployment artifacts for provided-scoped Quarkus extensions.
+        // quarkus:dependency-sbom skips provided-scoped extensions; their deployment
+        // JARs are discovered by Quarkus bootstrap via META-INF/quarkus-extension.yaml,
+        // not via Maven deps, so Aether can't find them transitively.
+        sbomCoords.addAll(deploymentCoordsForProvidedExtensions(project));
         PluginLogManager.getLog()
                 .info(String.format("[maven-lockfile] SBOM yielded %d Quarkus coordinates.", sbomCoords.size()));
 
@@ -121,6 +127,31 @@ public class QuarkusLockfileAugmenter implements LockfileGraphAugmenter {
                             "[maven-lockfile] %d Quarkus artifact(s) could not be resolved and were skipped.",
                             unresolved));
         }
+    }
+
+    private Set<MavenCoordinate> deploymentCoordsForProvidedExtensions(MavenProject project) {
+        Set<MavenCoordinate> result = new LinkedHashSet<>();
+        if (project.getDependencies() == null) {
+            return result;
+        }
+        for (org.apache.maven.model.Dependency dep : project.getDependencies()) {
+            if (!"provided".equals(dep.getScope()) && !"test".equals(dep.getScope())) {
+                continue;
+            }
+            String gid = dep.getGroupId();
+            if (gid == null || (!gid.startsWith("io.quarkus") && !gid.startsWith("io.quarkiverse"))) {
+                continue;
+            }
+            String deploymentArtifactId = dep.getArtifactId() + "-deployment";
+            result.add(new MavenCoordinate(gid, deploymentArtifactId, dep.getVersion(), "jar", null));
+        }
+        if (!result.isEmpty()) {
+            PluginLogManager.getLog()
+                    .info(String.format(
+                            "[maven-lockfile] Added %d deployment coord(s) from provided/test-scoped extensions.",
+                            result.size()));
+        }
+        return result;
     }
 
     private Set<MavenCoordinate> resolveTransitiveClosure(
